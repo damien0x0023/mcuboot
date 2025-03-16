@@ -78,6 +78,7 @@ zephyr_library_sources(
   main.c
   flash_map_extended.c
   os.c
+  ${BOOT_DIR}/../generated-pubkey.c
   keys.c
   )
 
