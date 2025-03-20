@@ -389,18 +389,18 @@ bootutil_img_validate(struct enc_key_data *enc_state, int image_index,
         }
 
         if (type == IMAGE_TLV_SHA256) {
-            // /*
-            //  * Verify the SHA256 image hash.  This must always be
-            //  * present.
-            //  */
-            // if (len != sizeof(hash)) {
-            //     rc = -1;
-            //     goto out;
-            // }
-            // rc = LOAD_IMAGE_DATA(hdr, fap, off, buf, sizeof(hash));
-            // if (rc) {
-            //     goto out;
-            // }
+            /*
+             * Verify the SHA256 image hash.  This must always be
+             * present.
+             */
+            if (len != sizeof(hash)) {
+                rc = -1;
+                goto out;
+            }
+            rc = LOAD_IMAGE_DATA(hdr, fap, off, hash, sizeof(hash));
+            if (rc) {
+                goto out;
+            }
 
             // FIH_CALL(boot_fih_memequal, fih_rc, hash, buf, sizeof(hash));
             // if (FIH_NOT_EQ(fih_rc, FIH_SUCCESS)) {
@@ -408,7 +408,7 @@ bootutil_img_validate(struct enc_key_data *enc_state, int image_index,
             //     goto out;
             // }
 
-            // sha256_valid = 1;
+            sha256_valid = 1;
 #ifdef EXPECTED_SIG_TLV
 #ifndef MCUBOOT_HW_KEY
         } else if (type == IMAGE_TLV_KEYHASH) {
