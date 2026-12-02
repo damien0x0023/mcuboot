@@ -41,6 +41,7 @@
 #include "bootutil/fault_injection_hardening.h"
 
 #include "mcuboot_config/mcuboot_config.h"
+#include "bootutil/bootutil_log.h"
 
 #ifdef MCUBOOT_ENC_IMAGES
 #include "bootutil/enc_key.h"
@@ -51,12 +52,23 @@
 #if defined(MCUBOOT_SIGN_EC256)
 #include "mbedtls/ecdsa.h"
 #endif
+#if defined(MCUBOOT_TELINK_PARALLEL_VERIFY)
+#include "bootutil/crypto/ecdsa.h"
+#endif
+
 #if defined(MCUBOOT_ENC_IMAGES) || defined(MCUBOOT_SIGN_RSA) || \
     defined(MCUBOOT_SIGN_EC256)
 #include "mbedtls/asn1.h"
 #endif
 
 #include "bootutil_priv.h"
+#if defined(MCUBOOT_TELINK_PARALLEL_VERIFY)
+#include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
+BOOT_LOG_MODULE_DECLARE(mcuboot);
+#endif
+
+#include <zephyr/drivers/gpio.h>
 
 #ifndef MCUBOOT_SIGN_PURE
 /*
@@ -470,6 +482,27 @@ static const uint16_t allowed_unprot_tlvs[] = {
 };
 #endif
 
+#if defined(MCUBOOT_TELINK_PARALLEL_VERIFY)
+extern int telink_tlx_sha_ecdsa_verify_parallel(uint32_t img_addr, uint32_t img_size,
+                                                const uint8_t *pub_key,
+                                                const uint8_t *sig,
+                                                const uint8_t *ref_hash);
+extern int telink_tlx_get_computed_hash(uint8_t *out, size_t out_len);
+extern unsigned int g_parallel_ecdsa_state;
+extern unsigned int g_parallel_ecdsa_ret;
+extern volatile unsigned char g_ecdsa_step_debug;
+extern unsigned int g_parallel_hash_equal;
+extern unsigned int g_parallel_n_bits_seen;
+extern unsigned int g_parallel_p_bits_seen;
+extern unsigned int g_parallel_bad_component;
+extern unsigned int g_parallel_sig_r_nonzero;
+extern unsigned int g_parallel_sig_s_nonzero;
+static unsigned int parallel_precheck_stage;
+
+#endif  /* MCUBOOT_TELINK_PARALLEL_VERIFY */
+
+
+#include <reg_include/gpio_reg.h>
 /*
  * Verify the integrity of the image.
  * Return non-zero if image could not be validated/does not validate.
@@ -511,6 +544,15 @@ bootutil_img_validate(struct boot_loader_state *state,
     uint8_t hash[IMAGE_HASH_SIZE];
 #endif
     int rc = 0;
+#if defined(MCUBOOT_TELINK_PARALLEL_VERIFY)
+    int parallel_ok = 0;
+    uint8_t raw_sig[SIG_BUF_SIZE];
+    uint8_t *pk, *pk_end;
+    bootutil_ecdsa_context ctx;
+#else
+    const int parallel_ok = 0;
+#endif
+
     FIH_DECLARE(fih_rc, FIH_FAILURE);
 #ifdef MCUBOOT_HW_ROLLBACK_PROT
     fih_int security_cnt = fih_int_encode(INT_MAX);
@@ -518,20 +560,39 @@ bootutil_img_validate(struct boot_loader_state *state,
     FIH_DECLARE(security_counter_valid, FIH_FAILURE);
 #endif
 
+#if defined(CONFIG_SOC_RISCV_TELINK_TL521X)
+	reg_gpio_pa_out_set = 0x10;	/* PA4 */
+	reg_gpio_pa_gpio   |= 0x10;
+	reg_gpio_pa_oen    &= ~0x10;
+#else
+    reg_gpio_pc_out_set = 0x08;	/* PC3 */
+	reg_gpio_pc_gpio   |= 0x08;
+	reg_gpio_pc_oen    &= ~0x08;
+#endif
+
 #if defined(EXPECTED_HASH_TLV) && !defined(MCUBOOT_SIGN_PURE)
 #if defined(MCUBOOT_SWAP_USING_OFFSET) && defined(MCUBOOT_SERIAL_RECOVERY)
     rc = bootutil_img_hash(state, hdr, fap, tmp_buf, tmp_buf_sz, hash, seed, seed_len,
                            start_offset);
 #else
+    #ifndef MCUBOOT_TELINK_PARALLEL_VERIFY
+
     rc = bootutil_img_hash(state, hdr, fap, tmp_buf, tmp_buf_sz, hash, seed, seed_len);
+
+    #else   /* MCUBOOT_TELINK_PARALLEL_VERIFY */
+    rc = 0;
+    #endif  /* MCUBOOT_TELINK_PARALLEL_VERIFY */
 #endif
     if (rc) {
         goto out;
     }
 
+#ifndef MCUBOOT_TELINK_PARALLEL_VERIFY
     if (out_hash) {
         memcpy(out_hash, hash, IMAGE_HASH_SIZE);
     }
+#endif  /* MCUBOOT_TELINK_PARALLEL_VERIFY */
+
 #endif
 
 #if defined(MCUBOOT_SIGN_PURE)
@@ -606,6 +667,8 @@ bootutil_img_validate(struct boot_loader_state *state,
                 goto out;
             }
 
+        #ifndef MCUBOOT_TELINK_PARALLEL_VERIFY
+
             FIH_CALL(boot_fih_memequal, fih_rc, hash, buf, sizeof(hash));
             if (FIH_NOT_EQ(fih_rc, FIH_SUCCESS)) {
                 FIH_SET(fih_rc, FIH_FAILURE);
@@ -613,6 +676,9 @@ bootutil_img_validate(struct boot_loader_state *state,
             }
 
             image_hash_valid = 1;
+        #else   /* MCUBOOT_TELINK_PARALLEL_VERIFY */
+            memcpy(hash, buf, len);
+        #endif /* MCUBOOT_TELINK_PARALLEL_VERIFY */
             break;
         }
 #endif /* defined(EXPECTED_HASH_TLV) && !defined(MCUBOOT_SIGN_PURE) */
@@ -663,8 +729,109 @@ bootutil_img_validate(struct boot_loader_state *state,
                 goto out;
             }
 #ifndef MCUBOOT_SIGN_PURE
+        #ifndef MCUBOOT_TELINK_PARALLEL_VERIFY
             FIH_CALL(bootutil_verify_sig, valid_signature, hash, sizeof(hash),
                                                            buf, len, key_id);
+        #else   /* !(MCUBOOT_TELINK_PARALLEL_VERIFY) */
+            /*  
+            * 转成驱动需要的 raw 格式后调用一次并行接口。
+            * 返回 0 表示“重算 hash == 参考 hash”且“签名有效”。 
+            * */
+            if (bootutil_decode_sig(raw_sig, buf, (buf + len))) {
+                rc = -1;
+                goto out;
+            }
+
+            /* call parallel verify */
+            /* 编译进的公钥是 DER；驱动要 raw x||y(64B)，去掉 0x04 前缀 */
+            pk      = (uint8_t *)bootutil_keys[key_id].key;
+            pk_end  = pk + *bootutil_keys[key_id].len;
+            if (bootutil_ecdsa_parse_public_key(&ctx, &pk, pk_end) || pk[0] != 0x04) {
+                BOOT_LOG_ERR("parallel: DER public key decode/prefix failed");
+                rc = -1;
+                goto out;
+            }
+            pk++;
+                      
+            BOOT_LOG_INF("parallel: enter addr=0x%x size=%u key=%d",
+                        (unsigned int)(CONFIG_FLASH_BASE_ADDRESS + flash_area_get_off(fap)),
+                        (unsigned int)(hdr->ih_hdr_size + hdr->ih_img_size + hdr->ih_protect_tlv_size),
+                        key_id);
+            rc = telink_tlx_sha_ecdsa_verify_parallel(
+                    CONFIG_FLASH_BASE_ADDRESS + flash_area_get_off(fap),
+                    hdr->ih_hdr_size + hdr->ih_img_size + hdr->ih_protect_tlv_size,
+                    pk, raw_sig, hash);
+  
+            /* XIP has been restored by the driver before any logging here. */
+            BOOT_LOG_INF("parallel: leave rc=0x%x state=%u ecdsa_ret=0x%x hash_equal=%u",
+                            (unsigned int)rc, g_parallel_ecdsa_state,
+                            g_parallel_ecdsa_ret, g_parallel_hash_equal);
+            BOOT_LOG_INF("parallel: p_bits=%u n_bits=%u r_nonzero=%u s_nonzero=%u bad_component=%u",
+                            g_parallel_p_bits_seen, g_parallel_n_bits_seen,
+                            g_parallel_sig_r_nonzero, g_parallel_sig_s_nonzero,
+                            g_parallel_bad_component);
+            if (rc == 0) {
+                parallel_ok = 1;
+                image_hash_valid = 1;
+                FIH_SET(valid_signature, FIH_SUCCESS);
+                FIH_SET(fih_rc, FIH_SUCCESS);
+                if (out_hash)
+                    (void)telink_tlx_get_computed_hash(out_hash, IMAGE_HASH_SIZE);
+            }
+            else{
+                uint8_t sw_hash[IMAGE_HASH_SIZE];
+
+                /* Failure-only diagnostics. printk remains enabled even when
+                * MCUboot LOG_LEVEL_OFF is selected. No output before verification
+                * and no output on the success path. XIP is restored on return. */
+                printk("parallel FAIL: stage=%u rc=0x%x state=%u ecdsa_ret=0x%x hash_equal=%u\n",
+                    parallel_precheck_stage, (unsigned int)rc,
+                    g_parallel_ecdsa_state, g_parallel_ecdsa_ret,
+                    g_parallel_hash_equal);
+                printk("parallel FAIL: ecdsa_step=%u\n", (unsigned int)g_ecdsa_step_debug);
+                printk("parallel FAIL: p_bits=%u n_bits=%u r_nonzero=%u s_nonzero=%u bad=%u\n",
+                    g_parallel_p_bits_seen, g_parallel_n_bits_seen,
+                    g_parallel_sig_r_nonzero, g_parallel_sig_s_nonzero,
+                    g_parallel_bad_component);
+                BOOT_LOG_ERR("parallel: failed rc=0x%x, fallback to software", (unsigned int)rc);
+
+                /* 硬件路径失败后的软件兜底。
+                 * 并行驱动把软件 SHA256 整段跳过了，镜像 hash 只有硬件那一份，
+                 * 硬件一出错镜像就永久无效（单槽下等于变砖）。
+                 * 这里补跑一次标准 MCUboot 的路径：重算 hash → 与 TLV 参考值比对
+                 * → 软件验签。三条都通过才允许镜像有效。
+                 * 注意 sw_hash 不能复用 hash[]：并行模式下 hash[] 存的是
+                 * TLV 里的参考 hash，后面的比对和验签还要用它。 */
+#if defined(MCUBOOT_SWAP_USING_OFFSET) && defined(MCUBOOT_SERIAL_RECOVERY)
+                rc = bootutil_img_hash(state, hdr, fap, tmp_buf, tmp_buf_sz,
+                                       sw_hash, seed, seed_len, start_offset);
+#else
+                rc = bootutil_img_hash(state, hdr, fap, tmp_buf, tmp_buf_sz,
+                                       sw_hash, seed, seed_len);
+#endif
+                if (rc) {
+                    goto out;
+                }
+                FIH_CALL(boot_fih_memequal, fih_rc, hash, sw_hash, sizeof(sw_hash));
+                if (FIH_NOT_EQ(fih_rc, FIH_SUCCESS)) {
+                    FIH_SET(fih_rc, FIH_FAILURE);
+                    goto out;
+                }
+                if (out_hash) {
+                    memcpy(out_hash, sw_hash, IMAGE_HASH_SIZE);
+                }
+                FIH_CALL(bootutil_verify_sig, valid_signature, hash, sizeof(hash),
+                         buf, len, key_id);
+                if (FIH_NOT_EQ(valid_signature, FIH_SUCCESS)) {
+                    FIH_SET(fih_rc, FIH_FAILURE);
+                    goto out;
+                }
+                BOOT_LOG_INF("parallel: software fallback succeeded");
+                image_hash_valid = 1;
+            }
+            // gpio_pin_set_dt(&led_test_hash, 0);
+        #endif  /* MCUBOOT_TELINK_PARALLEL_VERIFY */
+            // k_usleep(1);
 #else
             /* Directly check signature on the image, by using the mapping of
              * a device to memory. The pointer is beginning of image in flash,
@@ -744,6 +911,11 @@ out:
     if (rc) {
         FIH_SET(fih_rc, FIH_FAILURE);
     }
+#if defined(CONFIG_SOC_RISCV_TELINK_TL521X)
+	reg_gpio_pa_out_clear = 0x10;	/* PA4 */
+#else
+	reg_gpio_pc_out_clear = 0x08;	/* PC3 */
+#endif
 
     FIH_RET(fih_rc);
 }

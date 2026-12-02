@@ -28,3 +28,8 @@ rusty-tags.*
 
 # The target directory from Rust development
 /target/
+zephyr.bin
+signature.bin
+mcuboot_for_sign.bin
+boot/bootutil/src/image_validate_ly.c
+boot/bootutil/src/image_validate copy.c

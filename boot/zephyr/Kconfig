@@ -261,6 +261,19 @@ config BOOT_SIGNATURE_KEY_FILE
 	  with the public key information will be written in a format expected by
 	  MCUboot.
 
+config BOOT_TELINK_PARALLEL_VERIFY
+       bool "Telink hardware parallel hash and signature verification"
+       depends on BOOT_SIGNATURE_TYPE_ECDSA_P256
+       default y
+       help
+         Use the Telink crypto hardware to compute the image hash and verify
+         the ECDSA signature concurrently: the PKE engine verifies the
+         signature against the hash stored in the IMAGE_TLV_SHA256 TLV while
+         the DMA + HASH engine recompute the actual image hash in parallel.
+         The image is valid only if both the signature check passes and the
+         recomputed hash equals the stored one.
+
+
 config MCUBOOT_CLEANUP_ARM_CORE
 	bool "Perform core cleanup before chain-load the application"
 	depends on CPU_CORTEX_M

@@ -303,6 +303,8 @@ done:
 /* Entry point (.ResetVector) is at the very beginning of the image.
  * Simply copy the image to a suitable location and jump there.
  */
+#include <reg_include/gpio_reg.h>
+
 static void do_boot(struct boot_rsp *rsp)
 {
 #ifndef CONFIG_SOC_FAMILY_ESPRESSIF_ESP32
@@ -323,6 +325,12 @@ static void do_boot(struct boot_rsp *rsp)
 
     /* Jump to entry point */
     start = (void *)(SRAM_BASE_ADDRESS + rsp->br_hdr->ih_hdr_size);
+
+    /* 调试打点：TL323x/TL521x 走的是本 RISC-V 分支，跳转前把 PC0/PC1/PC3 拉低，
+     * 标志 mcuboot 结束（APP start.S 会马上再拉高 PC3，形成一段窄低脉冲）。
+     * B3 = PC0 高电平宽度 = do_boot() 耗时（含 copy_img_to_SRAM）。
+     */
+ 
     ((void (*)(void))start)();
 #endif /* CONFIG_SOC_FAMILY_ESPRESSIF_ESP32 */
 }
@@ -443,6 +451,12 @@ int main(void)
     int rc;
     FIH_DECLARE(fih_rc, FIH_FAILURE);
 
+#if defined(CONFIG_SOC_RISCV_TELINK_TL521X)
+	reg_gpio_pa_out_clear = 0x04;   /* PA2 (green LED) marker cleared at main entry */
+#else
+	reg_gpio_pc_out_clear = 0x02;   /* PC1 (green LED) marker cleared at main entry */
+#endif
+
     MCUBOOT_WATCHDOG_SETUP();
     MCUBOOT_WATCHDOG_FEED();
 
@@ -527,6 +541,10 @@ int main(void)
 #endif
 
     BOOT_HOOK_GO_CALL_FIH(boot_go_hook, FIH_BOOT_HOOK_REGULAR, fih_rc, &rsp);
+    /* 分段打点 B2 起点：PC1 第二次拉高 = boot_go() 入口
+     * (B1 = PC3 上升沿 -> 这里，即 main 入口到 boot_go 之前的准备工作)
+     */
+
     if (FIH_EQ(fih_rc, FIH_BOOT_HOOK_REGULAR)) {
         FIH_CALL(boot_go, fih_rc, &rsp);
     }
@@ -597,6 +615,7 @@ int main(void)
     mcuboot_status_change(MCUBOOT_STATUS_BOOTABLE_IMAGE_FOUND);
 
     ZEPHYR_BOOT_LOG_STOP();
+    
     do_boot(&rsp);
 
     mcuboot_status_change(MCUBOOT_STATUS_BOOT_FAILED);
