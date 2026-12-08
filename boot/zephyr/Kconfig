@@ -264,7 +264,7 @@ config BOOT_SIGNATURE_KEY_FILE
 config BOOT_TELINK_PARALLEL_VERIFY
        bool "Telink hardware parallel hash and signature verification"
        depends on BOOT_SIGNATURE_TYPE_ECDSA_P256
-       default y
+       default n
        help
          Use the Telink crypto hardware to compute the image hash and verify
          the ECDSA signature concurrently: the PKE engine verifies the
